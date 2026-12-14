@@ -2,6 +2,7 @@ import { ClockSync } from '../shared/clock'
 import { mediaPath, type MediaRef, type RelayMessage, type ShowState } from '../shared/protocol'
 
 import { PositionTracker } from './position'
+import { VoicePlayer, type VoiceDiagnostics } from './voice'
 
 /**
  * Player status, as shown to the listener.
@@ -76,6 +77,9 @@ export interface ListenDiagnostics {
     position: number | null
     file: string | null
     reschedules: number
+    /** AudioContext state: `running`, `suspended`, `interrupted` (iOS) or `closed`. */
+    audioState: string | null
+    voice: VoiceDiagnostics | null
 }
 
 interface Playing {
@@ -128,6 +132,9 @@ export class ListenSync extends EventTarget {
     private running = false
     private context: AudioContext | null = null
     private master: GainNode | null = null
+    private musicBus: GainNode | null = null
+    private voice: VoicePlayer | null = null
+    private voiceIsLive = false
     private socket: WebSocket | null = null
     private reconnectAttempt = 0
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -152,6 +159,8 @@ export class ListenSync extends EventTarget {
         position: null,
         file: null,
         reschedules: 0,
+        audioState: null,
+        voice: null,
     }
 
     /**
@@ -202,7 +211,18 @@ export class ListenSync extends EventTarget {
      * @return {ListenDiagnostics}
      */
     get diagnostics(): ListenDiagnostics {
-        return { ...this.diag }
+        return { ...this.diag, voice: this.voice?.diagnostics ?? null }
+    }
+
+    /**
+     * Whether live microphone audio is being heard right now.
+     *
+     * @since  [NEXT_VERSION]
+     *
+     * @return {boolean}
+     */
+    get voiceLive(): boolean {
+        return this.voiceIsLive
     }
 
     /**
@@ -230,10 +250,23 @@ export class ListenSync extends EventTarget {
 
         const context = new AudioContext()
         const master = context.createGain()
+        const musicBus = context.createGain()
 
+        // Songs play through the music bus so live voice can turn them down
+        // without touching the song scheduling.
+        musicBus.connect( master )
         master.connect( context.destination )
         this.context = context
         this.master = master
+        this.musicBus = musicBus
+        this.voice = new VoicePlayer( {
+            context,
+            output: master,
+            musicBus,
+            clock: this.clock,
+            contextTimeAt: ( localMs ) => this.contextTimeAt( localMs ),
+            onLive: ( live ) => this.setVoiceLive( live ),
+        } )
 
         // Unlock output on iOS with a one-sample silent buffer inside the gesture.
         const unlock = context.createBufferSource()
@@ -241,6 +274,9 @@ export class ListenSync extends EventTarget {
         unlock.buffer = context.createBuffer( 1, 1, context.sampleRate )
         unlock.connect( context.destination )
         unlock.start()
+
+        this.startKeepAlive( context )
+        this.startMediaSession()
 
         const resumed = context.resume()
 
@@ -276,6 +312,8 @@ export class ListenSync extends EventTarget {
         }
 
         this.stopPlayback( false )
+        this.voice?.close()
+        this.voice = null
         this.cache.clear()
         this.tracker.reset()
         this.clock.reset()
@@ -284,12 +322,53 @@ export class ListenSync extends EventTarget {
         void this.context?.close()
         this.context = null
         this.master = null
+        this.musicBus = null
 
         if ( 'mediaSession' in navigator ) {
             navigator.mediaSession.playbackState = 'none'
+
+            try {
+                navigator.mediaSession.setActionHandler( 'play', null )
+            } catch {
+                // Action not supported.
+            }
         }
 
         this.setStatus( 'idle' )
+    }
+
+    /**
+     * Resume audio the browser paused (for example after switching tabs on
+     * iOS, which only allows a restart from a tap). Call from a tap or click
+     * handler.
+     *
+     * @since  [NEXT_VERSION]
+     *
+     * @return {Promise<void>}
+     */
+    async resumeAudio(): Promise<void> {
+        const context = this.context
+
+        if ( ! this.running || ! context || context.state === 'closed' ) {
+            return
+        }
+
+        const unlock = context.createBufferSource()
+
+        unlock.buffer = context.createBuffer( 1, 1, context.sampleRate )
+        unlock.connect( context.destination )
+        unlock.start()
+
+        await context.resume()
+
+        this.diag.audioState = context.state
+        this.emitDiagnostics()
+
+        if ( this.playing ) {
+            this.reschedule()
+        } else {
+            this.applyShow()
+        }
     }
 
     /**
@@ -328,6 +407,8 @@ export class ListenSync extends EventTarget {
         const url = this.relayUrl.replace( /^http/, 'ws' ) + '/ws' + ( query ? `?${ query }` : '' )
         const socket = new WebSocket( url )
 
+        // Live microphone audio arrives as binary messages.
+        socket.binaryType = 'arraybuffer'
         this.socket = socket
 
         socket.onopen = () => {
@@ -338,6 +419,16 @@ export class ListenSync extends EventTarget {
         }
 
         socket.onmessage = ( event ) => {
+            if ( event.data instanceof ArrayBuffer ) {
+                try {
+                    this.voice?.push( event.data )
+                } catch ( error ) {
+                    console.error( 'listen-sync: bad voice packet', error )
+                }
+
+                return
+            }
+
             if ( typeof event.data !== 'string' ) {
                 return
             }
@@ -459,9 +550,9 @@ export class ListenSync extends EventTarget {
 
     private schedule( key: string, buffer: AudioBuffer ): void {
         const context = this.context
-        const master = this.master
+        const musicBus = this.musicBus
 
-        if ( ! context || ! master || ! this.clock.ready ) {
+        if ( ! context || ! musicBus || ! this.clock.ready ) {
             // The first pong has not arrived yet; check() retries.
             return
         }
@@ -481,7 +572,7 @@ export class ListenSync extends EventTarget {
 
         source.buffer = buffer
         source.connect( gain )
-        gain.connect( master )
+        gain.connect( musicBus )
 
         const previous = this.playing
 
@@ -535,6 +626,16 @@ export class ListenSync extends EventTarget {
             return
         }
 
+        this.diag.audioState = this.context.state
+
+        // iOS can suspend or interrupt the context (screen lock, a call, an
+        // audio route change). Try to bring it back; this succeeds once the
+        // interruption ends.
+        if ( this.context.state !== 'running' && this.context.state !== 'closed' ) {
+            void this.context.resume().catch( () => {} )
+        }
+
+        this.voice?.tick()
         this.diag.outputLatencyMs = Math.round( ( this.context.outputLatency || this.context.baseLatency || 0 ) * 1000 )
         this.diag.file = this.tracker.currentFile
 
@@ -669,9 +770,10 @@ export class ListenSync extends EventTarget {
             }
         }
 
-        if ( 'mediaSession' in navigator ) {
-            navigator.mediaSession.playbackState = 'paused'
-        }
+        // The media session stays "playing" between songs and shows: a
+        // paused session lets iOS treat the page as done and suspend its
+        // audio while the screen is locked, and audio suspended there only
+        // starts again from a tap.
     }
 
     private decode( ref: MediaRef ): Promise<AudioBuffer> {
@@ -809,6 +911,32 @@ export class ListenSync extends EventTarget {
         }
     }
 
+    /**
+     * Mark the media session as playing for as long as the listener is on,
+     * and let the lock screen play control bring the audio back if the
+     * system paused it (a lock screen control counts as a tap).
+     *
+     * @since  [NEXT_VERSION]
+     *
+     * @return {void}
+     */
+    private startMediaSession(): void {
+        if ( ! ( 'mediaSession' in navigator ) ) {
+            return
+        }
+
+        navigator.mediaSession.playbackState = 'playing'
+
+        try {
+            navigator.mediaSession.setActionHandler( 'play', () => {
+                navigator.mediaSession.playbackState = 'playing'
+                void this.resumeAudio()
+            } )
+        } catch {
+            // Action not supported.
+        }
+    }
+
     private updateMediaSession( ref: MediaRef ): void {
         if ( ! ( 'mediaSession' in navigator ) || typeof MediaMetadata === 'undefined' ) {
             return
@@ -827,6 +955,44 @@ export class ListenSync extends EventTarget {
 
         this.currentStatus = status
         this.dispatchEvent( new CustomEvent( 'status', { detail: status } ) )
+    }
+
+    /**
+     * Play an inaudible loop for as long as the listener is on.
+     *
+     * Between songs the page would otherwise produce no sound, and iOS then
+     * suspends the AudioContext when the screen locks or Safari goes to the
+     * background. Live voice could not play after that, because it arrives
+     * without a tap to resume audio. The loop is dither at about -100 dBFS.
+     *
+     * @since  [NEXT_VERSION]
+     *
+     * @param  {AudioContext}  context  Listener audio context.
+     * @return {void}
+     */
+    private startKeepAlive( context: AudioContext ): void {
+        const buffer = context.createBuffer( 1, context.sampleRate, context.sampleRate )
+        const samples = buffer.getChannelData( 0 )
+
+        for ( let i = 0; i < samples.length; i++ ) {
+            samples[ i ] = ( Math.random() * 2 - 1 ) * 1e-5
+        }
+
+        const source = context.createBufferSource()
+
+        source.buffer = buffer
+        source.loop = true
+        source.connect( context.destination )
+        source.start()
+    }
+
+    private setVoiceLive( live: boolean ): void {
+        if ( live === this.voiceIsLive ) {
+            return
+        }
+
+        this.voiceIsLive = live
+        this.dispatchEvent( new CustomEvent( 'voice', { detail: live } ) )
     }
 
     private emitDiagnostics(): void {

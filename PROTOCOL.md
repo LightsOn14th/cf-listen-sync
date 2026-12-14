@@ -36,6 +36,8 @@ File names are percent-encoded per RFC 3986 (`%20` for spaces, never `+`).
 { "type": "hb" }
 ```
 
+Plus binary voice packets, see [Live microphone](#live-microphone).
+
 `pos` seconds into `file` was leaving FPP's audio output at relay time `at`. FPP 10 already corrects its reported position for audio output latency. The plugin sends a sample every 0.5 s, immediately on a file change, and a stop when the media stops. `hb` every 10 s keeps the connection marked alive.
 
 ## Relay to listeners
@@ -59,6 +61,28 @@ File names are percent-encoded per RFC 3986 (`%20` for spaces, never `+`).
 ```
 
 `version` is `null` when the file has not been uploaded yet; listeners show it as unavailable. If the plugin disconnects, the relay marks the source offline but keeps the state for 60 s so listeners can keep playing through a short network drop.
+
+## Live microphone
+
+The plugin sends speech as **binary** WebSocket messages; the relay checks the layout and forwards each one unchanged to every listener. Voice is not part of `ShowState`, is never stored, and listeners that do not understand binary messages ignore them.
+
+Layout (little-endian), `encodeVoicePacket` / `decodeVoicePacket` in [src/shared/protocol.ts](src/shared/protocol.ts):
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | uint8 | `0x56` (`V`) |
+| 1 | uint8 | layout version, `1` |
+| 2 | uint8 | flags: `1` first packet of a talk spurt, `2` last packet |
+| 3 | uint8 | frame count (0 to 50) |
+| 4 | uint32 | sequence number |
+| 8 | float64 | relay time (ms) at which the first frame was captured |
+| 16 | uint16 | frame duration in ms (20) |
+| 18 | uint16 | reserved, `0` |
+| 20 | frames | each a uint16 length and one Opus packet (48 kHz mono) |
+
+The plugin sends 5 frames (100 ms) per packet while the speech gate is open, the 300 ms before it opened in the first packet, and an end packet after 1.5 s below the threshold.
+
+Listeners play frame `i` at relay time `at + i * frameMs + delay`, anchored to AudioContext time once per talk spurt. The delay starts at 700 ms and is chosen per spurt from recent arrival times (95th percentile plus 150 ms, 300 to 2000 ms), and grows by 200 ms if frames keep arriving too late. While voice is heard the music is turned down to 0.4 (about -8 dB) and restored 0.8 s after the last frame.
 
 ## Listener playback
 

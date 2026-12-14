@@ -2,6 +2,8 @@ import { DurableObject } from 'cloudflare:workers'
 
 import {
     PROTOCOL_VERSION,
+    VOICE_FLAG_END,
+    decodeVoicePacket,
     type MediaRef,
     type MediaSample,
     type PlaybackState,
@@ -43,6 +45,15 @@ const PLUGIN_SILENCE_MS = 30_000
 // Listeners keep extrapolating the position until then.
 const SOURCE_GRACE_MS = 60_000
 
+// The microphone counts as live in `/api/state` while packets keep arriving
+// this often.
+const VOICE_LIVE_MS = 2_000
+
+// A playing media position that has not moved this far for this long means
+// the show is paused.
+const PAUSE_POSITION_EPSILON_S = 0.05
+const PAUSE_DETECT_MS = 1_500
+
 const MAX_LISTENERS = 5_000
 const MAX_MESSAGE_BYTES = 64 * 1024
 const MAX_PLAYLIST_ITEMS = 500
@@ -79,7 +90,11 @@ export class Show extends DurableObject<Env> {
     private playlist: { name: string, items: string[] } | null = null
     private lostSourceAt: number | null = null
     private sample: MediaSample | null = null
+    /** Last sample where the media position moved, to spot a paused show. */
+    private positionMark: MediaSample | null = null
     private versions = new Map<string, string>()
+    private lastVoiceAt: number | null = null
+    private voiceLive = false
 
     /**
      * @since  [NEXT_VERSION]
@@ -226,7 +241,16 @@ export class Show extends DurableObject<Env> {
         // the arrival time of the message, which is what a pong must report.
         const now = Date.now()
 
-        if ( typeof raw !== 'string' || raw.length > MAX_MESSAGE_BYTES ) {
+        if ( typeof raw !== 'string' ) {
+            if ( raw.byteLength <= MAX_MESSAGE_BYTES && this.ctx.getTags( ws ).includes( PLUGIN_TAG ) ) {
+                ws.serializeAttachment( { lastSeen: now } satisfies PluginAttachment )
+                this.onVoice( raw, now )
+            }
+
+            return
+        }
+
+        if ( raw.length > MAX_MESSAGE_BYTES ) {
             return
         }
 
@@ -385,10 +409,16 @@ export class Show extends DurableObject<Env> {
      *
      * @since  [NEXT_VERSION]
      *
-     * @return {Promise<ShowState & { listeners: number }>}
+     * @return {Promise<ShowState & { listeners: number, voice: { live: boolean, lastAt: number | null } }>}
      */
-    async getState(): Promise<ShowState & { listeners: number }> {
-        return { ...this.snapshot(), listeners: this.publicListenerCount() }
+    async getState(): Promise<ShowState & { listeners: number, voice: { live: boolean, lastAt: number | null } }> {
+        const live = this.voiceLive && this.lastVoiceAt !== null && Date.now() - this.lastVoiceAt < VOICE_LIVE_MS
+
+        return {
+            ...this.snapshot(),
+            listeners: this.publicListenerCount(),
+            voice: { live, lastAt: this.lastVoiceAt },
+        }
     }
 
     /**
@@ -523,11 +553,19 @@ export class Show extends DurableObject<Env> {
     }
 
     private async onMedia( message: Extract<PluginMessage, { type: 'media' }> ): Promise<void> {
-        const state: PlaybackState = message.state === 'playing' ? 'playing' : 'stopped'
+        let state: PlaybackState = message.state === 'playing' ? 'playing' : 'stopped'
         const file = typeof message.file === 'string' ? message.file.slice( 0, 255 ) : ''
 
         if ( state === 'playing' && ( ! file || ! Number.isFinite( message.pos ) || ! Number.isFinite( message.at ) ) ) {
             return
+        }
+
+        if ( state === 'playing' && this.isPositionFrozen( file, message.pos, message.at ) ) {
+            // A paused show: report it as stopped, so listeners stay connected
+            // and pick the song up where it left off when it resumes.
+            state = 'stopped'
+        } else if ( state !== 'playing' ) {
+            this.positionMark = null
         }
 
         const nextFile = state === 'playing' ? file : null
@@ -551,6 +589,59 @@ export class Show extends DurableObject<Env> {
         if ( this.sample ) {
             this.broadcast( { type: 'sample', sample: this.sample } )
         }
+    }
+
+    /**
+     * Forward a live microphone packet to every listener unchanged. Voice is
+     * not part of the show state and is never stored.
+     *
+     * @since  [NEXT_VERSION]
+     *
+     * @param  {ArrayBuffer}  raw  Binary voice packet from the plugin.
+     * @param  {number}       now  Arrival time.
+     * @return {void}
+     */
+    private onVoice( raw: ArrayBuffer, now: number ): void {
+        const packet = decodeVoicePacket( raw )
+
+        if ( ! packet ) {
+            return
+        }
+
+        this.lastVoiceAt = now
+        this.voiceLive = ( packet.flags & VOICE_FLAG_END ) === 0
+
+        for ( const ws of this.ctx.getWebSockets( LISTENER_TAG ) ) {
+            try {
+                ws.send( raw )
+            } catch {
+                // The socket is closing; its close handler cleans up.
+            }
+        }
+    }
+
+    /**
+     * Whether a playing sample shows the position standing still while time
+     * moves on, which is how a paused FPP can report its media. Without this
+     * the player would keep jumping back to the paused position.
+     *
+     * @since  [NEXT_VERSION]
+     *
+     * @param  {string}  file  Media file.
+     * @param  {number}  pos   Position in seconds.
+     * @param  {number}  at    Relay time of the position, in ms.
+     * @return {boolean}
+     */
+    private isPositionFrozen( file: string, pos: number, at: number ): boolean {
+        const mark = this.positionMark
+
+        if ( ! mark || mark.file !== file || Math.abs( pos - mark.pos ) >= PAUSE_POSITION_EPSILON_S || at < mark.at ) {
+            this.positionMark = { file, pos, at }
+
+            return false
+        }
+
+        return at - mark.at > PAUSE_DETECT_MS
     }
 
     private async onPlaylist( message: Extract<PluginMessage, { type: 'playlist' }> ): Promise<void> {

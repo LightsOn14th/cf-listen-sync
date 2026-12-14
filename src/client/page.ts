@@ -1,4 +1,5 @@
 import { ListenSync, type ListenDiagnostics, type ListenStatus } from './index'
+import type { VoiceDiagnostics } from './voice'
 import type { ShowState } from '../shared/protocol'
 
 const OFFSET_KEY = 'listen-sync-offset-ms'
@@ -15,11 +16,20 @@ const STATUS_TEXT: Record<ListenStatus, string> = {
     error: 'Audio could not be loaded',
 }
 
+const VOICE_DECODER_TEXT: Record<VoiceDiagnostics['decoder'], string> = {
+    pending: 'Checking',
+    webcodecs: 'WebCodecs',
+    unsupported: 'Not supported in this browser',
+}
+
 const $ = <T extends HTMLElement>( id: string ): T => document.getElementById( id ) as T
 
 const toggle = $<HTMLButtonElement>( 'toggle' )
 const statusLine = $<HTMLParagraphElement>( 'status' )
 const nowPlaying = $<HTMLParagraphElement>( 'now-playing' )
+const voiceLine = $<HTMLParagraphElement>( 'voice' )
+const pausedBox = $<HTMLDivElement>( 'paused' )
+const resumeButton = $<HTMLButtonElement>( 'resume' )
 const offsetInput = $<HTMLInputElement>( 'offset' )
 const offsetValue = $<HTMLOutputElement>( 'offset-value' )
 const offsetDown = $<HTMLButtonElement>( 'offset-down' )
@@ -119,6 +129,7 @@ function renderShow( show: ShowState | null ): void {
  */
 function renderDiagnostics( d: ListenDiagnostics ): void {
     const ms = ( value: number | null ): string => ( value === null ? '-' : `${ Math.round( value ) } ms` )
+    const voice = d.voice
 
     diagnostics.textContent = [
         `Sync error: ${ ms( d.errorMs ) }`,
@@ -127,6 +138,13 @@ function renderDiagnostics( d: ListenDiagnostics ): void {
         `Output latency: ${ ms( d.outputLatencyMs ) }`,
         `Position: ${ d.position === null ? '-' : d.position.toFixed( 2 ) + ' s' }`,
         `Corrections: ${ d.reschedules }`,
+        `Audio: ${ d.audioState ?? '-' }`,
+        `Microphone decoder: ${ voice ? VOICE_DECODER_TEXT[ voice.decoder ] : '-' }`,
+        `Microphone packets: ${ voice ? voice.packets : '-' }`,
+        `Microphone late frames: ${ voice ? voice.lateFrames : '-' }`,
+        `Microphone frames skipped (audio stopped): ${ voice ? voice.skippedFrames : '-' }`,
+        `Microphone delay: ${ ms( voice?.delayMs ?? null ) }`,
+        `Microphone decoded level: ${ voice?.decodedPeakDb === null || voice?.decodedPeakDb === undefined ? '-' : voice.decodedPeakDb + ' dBFS' }`,
     ].join( '\n' )
 }
 
@@ -137,6 +155,8 @@ toggle.addEventListener( 'click', () => {
         toggle.textContent = 'Listen'
         toggle.setAttribute( 'aria-pressed', 'false' )
         statusLine.textContent = STATUS_TEXT.idle
+        voiceLine.hidden = true
+        pausedBox.hidden = true
         renderShow( null )
         void holdWakeLock( false )
 
@@ -159,8 +179,15 @@ toggle.addEventListener( 'click', () => {
         renderShow( ( event as CustomEvent<ShowState> ).detail )
     } )
 
+    player.addEventListener( 'voice', ( event ) => {
+        voiceLine.hidden = ! ( event as CustomEvent<boolean> ).detail
+    } )
+
     player.addEventListener( 'diagnostics', ( event ) => {
-        renderDiagnostics( ( event as CustomEvent<ListenDiagnostics> ).detail )
+        const detail = ( event as CustomEvent<ListenDiagnostics> ).detail
+
+        renderDiagnostics( detail )
+        pausedBox.hidden = detail.audioState === null || detail.audioState === 'running'
     } )
 
     toggle.textContent = 'Stop'
@@ -169,6 +196,12 @@ toggle.addEventListener( 'click', () => {
     player.start().catch( ( error ) => {
         console.error( error )
         statusLine.textContent = STATUS_TEXT.error
+    } )
+} )
+
+resumeButton.addEventListener( 'click', () => {
+    player?.resumeAudio().catch( ( error ) => {
+        console.error( error )
     } )
 } )
 

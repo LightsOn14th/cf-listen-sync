@@ -92,6 +92,21 @@ button.primary {
     font-weight: 600;
 }
 
+.paused {
+    margin: 0.75rem 0 0;
+}
+
+.paused p {
+    margin: 0 0 0.5rem;
+    font-weight: 600;
+}
+
+.voice {
+    margin: 0.25rem 0 0;
+    color: var( --accent );
+    font-weight: 600;
+}
+
 .now-playing {
     min-height: 1.5em;
     margin: 0.25rem 0 1.5rem;

@@ -17,6 +17,11 @@
         <button id="toggle" class="primary" type="button" aria-pressed="false">Listen</button>
 
         <p id="status" class="status" role="status" aria-live="polite"></p>
+        <p id="voice" class="voice" hidden>Microphone live</p>
+        <div id="paused" class="paused" hidden>
+            <p>Audio paused by the browser</p>
+            <button id="resume" type="button">Resume audio</button>
+        </div>
         <p id="now-playing" class="now-playing"></p>
 
         <section class="offset" aria-labelledby="offset-label">
